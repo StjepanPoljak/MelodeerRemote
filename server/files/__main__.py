@@ -2,36 +2,53 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import subprocess
 import os.path
-import tempfile
-import shutil
 import threading
 
-PLAY_LOOP = False
-PLAY_LOOP_LOCK = threading.Lock()
-MUSIC_PATH = f"/media"
-VOLUME_STEP=5
+import mpd
 
-def set_play_loop(val):
-    global PLAY_LOOP
-    with PLAY_LOOP_LOCK:
-        PLAY_LOOP = val
+# Playback is delegated to MPD (see /etc/mpd.conf). MPD keeps a fixed-size
+# decoded-audio buffer (audio_buffer_size) and keeps filling it from the next
+# queued song, so there are no gaps between songs even when files come slowly
+# over NFS. Songs are added by absolute file:// URI over MPD's local unix
+# socket, so MPD needs no music database of the share.
 
-def play_thread(to_play, event):
-    global PLAY_LOOP
-    killall()
-    set_play_loop(True)
-    got_first = False
-    for f in to_play:
-        with PLAY_LOOP_LOCK:
-            if not PLAY_LOOP:
-                break
-        with tempfile.NamedTemporaryFile(suffix=".flac", delete=False) as temp_file:
-            shutil.copy(os.path.join(MUSIC_PATH, f), temp_file.name)
-            if not got_first:
-                got_first = True
-                event.set()
-            proc = subprocess.Popen(["sndfile-play", temp_file.name])
-            proc.wait()
+MPD_SOCKET = "/run/mpd/socket"
+MPD_LOCK = threading.Lock()
+
+MD_VOLUME_STEP = 0.1
+
+
+def mpd_call(fn):
+    """Run fn(client) on a fresh connection to MPD (robust to MPD restarts)."""
+    with MPD_LOCK:
+        client = mpd.MPDClient()
+        client.timeout = 10
+        client.connect(MPD_SOCKET)
+        try:
+            return fn(client)
+        finally:
+            try:
+                client.disconnect()
+            except Exception:
+                pass
+
+
+def to_uri(path):
+    return "file://" + os.path.normpath(os.path.join(MUSIC_PATH, path))
+
+
+def start_playing(to_play):
+    def run(c):
+        c.stop()
+        c.clear()
+        for f in to_play:
+            try:
+                c.add(to_uri(f))
+            except mpd.CommandError as e:
+                print(f"Cannot queue {f}: {e}")
+        if int(c.status().get("playlistlength", 0)) > 0:
+            c.play(0)
+    mpd_call(run)
 
 def get_volume():
     return int(subprocess.check_output(["amixer", "sget", "'Digital',0"]).decode("utf-8").split("[")[1].split("%")[0])
@@ -39,6 +56,8 @@ def get_volume():
 def set_volume(new_volume):
     subprocess.call(["amixer", "-q", "sset", "'Digital',0", f"{new_volume}%"])
     subprocess.call(["amixer", "sget", "'Digital',0"])
+
+VOLUME_STEP=5
 
 def dec_volume(step):
     set_volume(max(0, get_volume() - VOLUME_STEP))
@@ -59,9 +78,12 @@ def split_path(path):
     return res
 
 def killall():
-    global PLAY_LOOP
-    subprocess.call(['pkill', '-9', 'sndfile-play'])
-    set_play_loop(False)
+    def run(c):
+        c.stop()
+        c.clear()
+    mpd_call(run)
+
+MUSIC_PATH = f"/media"
 
 class MelodeerHandler(BaseHTTPRequestHandler):
 
@@ -112,10 +134,7 @@ class MelodeerHandler(BaseHTTPRequestHandler):
             dec_volume(MD_VOLUME_STEP)
 
         if to_play:
-            event = threading.Event()
-            thread = threading.Thread(target=play_thread, args=(to_play, event))
-            thread.start()
-            event.wait()
+            start_playing(to_play)
 
         # Process received JSON data
         response_json = {
@@ -132,6 +151,7 @@ class MelodeerHandler(BaseHTTPRequestHandler):
 
         response_data = json.dumps(response_json).encode('utf-8')
         self.wfile.write(response_data)
+
 
 if __name__ == '__main__':
     port = 29486

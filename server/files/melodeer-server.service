@@ -1,8 +1,10 @@
 [Unit]
 Description=Melodeer Server
-After=network.target sound.target
+After=network.target sound.target mpd.service
+Wants=mpd.service
 
 [Service]
+User=pi
 ExecStart=/usr/bin/python3 /opt/melodeer-server/__main__.py
 Restart=always
 WorkingDirectory=/
